@@ -1,0 +1,604 @@
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+from typing import Dict, List, Optional, Tuple
+
+try:
+    import hid  # Requiere: pip install hidapi
+except ImportError:
+    hid = None
+
+
+def parsear_items_hid_descriptor(desc_bytes: bytes) -> List[str]:
+    """
+    Decodifica de forma básica los 'short items' de un HID Report Descriptor
+    para visualizar cómo luce su estructura interna sin inventar significados.
+    """
+    lineas: List[str] = []
+    i = 0
+    n = len(desc_bytes)
+
+    usage_pages = {
+        0x01: "Generic Desktop Controls",
+        0x02: "Simulation Controls",
+        0x05: "Game Controls",
+        0x09: "Button",
+        0x0C: "Consumer",
+    }
+    generic_usages = {
+        0x01: "Pointer",
+        0x02: "Mouse",
+        0x04: "Joystick",
+        0x05: "Game Pad",
+        0x06: "Keyboard",
+        0x30: "X",
+        0x31: "Y",
+        0x32: "Z",
+        0x33: "Rx",
+        0x34: "Ry",
+        0x35: "Rz",
+        0x39: "Hat Switch",
+    }
+
+    while i < n:
+        b0 = desc_bytes[i]
+        # Long item (0xFE)
+        if b0 == 0xFE:
+            if i + 2 >= n:
+                break
+            long_size = desc_bytes[i + 1]
+            long_tag = desc_bytes[i + 2]
+            payload = desc_bytes[i + 3 : i + 3 + long_size]
+            hex_pay = " ".join(f"{x:02X}" for x in payload)
+            lineas.append(f"[{i:03d}] Long Item (Tag 0x{long_tag:02X}, {long_size}B): {hex_pay}")
+            i += 3 + long_size
+            continue
+
+        size_code = b0 & 0x03
+        size = 4 if size_code == 3 else size_code
+        item_type = (b0 >> 2) & 0x03  # 0=Main, 1=Global, 2=Local
+        tag = (b0 >> 4) & 0x0F
+
+        if i + 1 + size > n:
+            lineas.append(f"[{i:03d}] Byte truncado: {b0:02X}")
+            break
+
+        raw_chunk = desc_bytes[i : i + 1 + size]
+        hex_chunk = " ".join(f"{x:02X}" for x in raw_chunk)
+        val_unsigned = int.from_bytes(desc_bytes[i + 1 : i + 1 + size], byteorder="little", signed=False)
+        val_signed = int.from_bytes(desc_bytes[i + 1 : i + 1 + size], byteorder="little", signed=True) if size > 0 else 0
+
+        tipo_str = {0: "Main", 1: "Global", 2: "Local"}.get(item_type, "Reserved")
+        detalle = f"{tipo_str} Tag=0x{tag:X}"
+
+        if item_type == 0:  # Main
+            flags = f" (0x{val_unsigned:02X})" if size > 0 else ""
+            if tag == 0x8:
+                detalle = f"Input{flags}"
+            elif tag == 0x9:
+                detalle = f"Output{flags}"
+            elif tag == 0xA:
+                detalle = f"Collection ({val_unsigned})"
+            elif tag == 0xB:
+                detalle = f"Feature{flags}"
+            elif tag == 0xC:
+                detalle = "End Collection"
+        elif item_type == 1:  # Global
+            if tag == 0x0:
+                up_name = usage_pages.get(val_unsigned, "Vendor/Other")
+                detalle = f"Usage Page = 0x{val_unsigned:04X} ({up_name})"
+            elif tag == 0x1:
+                detalle = f"Logical Minimum = {val_signed}"
+            elif tag == 0x2:
+                detalle = f"Logical Maximum = {val_signed}"
+            elif tag == 0x3:
+                detalle = f"Physical Minimum = {val_signed}"
+            elif tag == 0x4:
+                detalle = f"Physical Maximum = {val_signed}"
+            elif tag == 0x7:
+                detalle = f"Report Size = {val_unsigned} bits"
+            elif tag == 0x8:
+                detalle = f"Report ID = {val_unsigned}"
+            elif tag == 0x9:
+                detalle = f"Report Count = {val_unsigned}"
+        elif item_type == 2:  # Local
+            if tag == 0x0:
+                u_name = generic_usages.get(val_unsigned, "")
+                suf = f" ({u_name})" if u_name else ""
+                detalle = f"Usage = 0x{val_unsigned:02X}{suf}"
+            elif tag == 0x1:
+                detalle = f"Usage Minimum = {val_unsigned}"
+            elif tag == 0x2:
+                detalle = f"Usage Maximum = {val_unsigned}"
+
+        lineas.append(f"[{i:03d}] {hex_chunk:<14} -> {detalle}")
+        i += 1 + size
+
+    return lineas
+
+
+class SeizaHIDVisualizerApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Inspector HID en Vivo — Mando Tipo Seiza & Report Descriptor")
+        self.root.configure(bg="#FFFFFF")
+        self.root.geometry("1180x800")
+
+        self.device = None
+        self.reading = False
+        self.read_thread: Optional[threading.Thread] = None
+        self.devices_map: Dict[str, dict] = {}
+        self.prev_report: Optional[bytes] = None
+        self.center_report: Optional[bytes] = None
+
+        self.canvas_items: Dict[str, int] = {}
+        self.byte_boxes: List[Dict[str, tk.Label]] = []
+
+        self._construir_ui()
+        self._refrescar_dispositivos()
+
+    def _construir_ui(self) -> None:
+        # 1. Barra superior de conexión USB HID
+        conn_frame = tk.Frame(self.root, bg="#F8FAFC", bd=1, relief=tk.SOLID, padx=12, pady=8)
+        conn_frame.pack(fill=tk.X, padx=16, pady=(12, 6))
+
+        tk.Label(
+            conn_frame,
+            text="Dispositivo USB HID:",
+            font=("Consolas", 10, "bold"),
+            bg="#F8FAFC",
+            fg="#111111",
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.combo_devices = ttk.Combobox(conn_frame, width=58, state="readonly", font=("Consolas", 9))
+        self.combo_devices.pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            conn_frame,
+            text="Actualizar lista",
+            font=("Consolas", 9),
+            bg="#FFFFFF",
+            relief=tk.SOLID,
+            bd=1,
+            command=self._refrescar_dispositivos,
+        ).pack(side=tk.LEFT, padx=4)
+
+        self.btn_connect = tk.Button(
+            conn_frame,
+            text="Conectar y Leer",
+            font=("Consolas", 9, "bold"),
+            bg="#16A34A",
+            fg="#FFFFFF",
+            relief=tk.SOLID,
+            bd=1,
+            command=self._toggle_conexion,
+        )
+        self.btn_connect.pack(side=tk.LEFT, padx=6)
+
+        tk.Button(
+            conn_frame,
+            text="Recalibrar Centro",
+            font=("Consolas", 9),
+            bg="#EFF6FF",
+            fg="#1D4ED8",
+            relief=tk.SOLID,
+            bd=1,
+            command=self._recalibrar_centro,
+        ).pack(side=tk.LEFT, padx=4)
+
+        self.lbl_status = tk.Label(
+            conn_frame,
+            text="Desconectado",
+            font=("Consolas", 9, "bold"),
+            bg="#F8FAFC",
+            fg="#DC2626",
+        )
+        self.lbl_status.pack(side=tk.RIGHT)
+
+        # 2. Zona central: Dibujo del mando (izquierda) + Bytes Hex/Bin (derecha)
+        mid_container = tk.Frame(self.root, bg="#FFFFFF")
+        mid_container.pack(fill=tk.BOTH, expand=False, padx=16, pady=6)
+
+        pad_panel = tk.LabelFrame(
+            mid_container,
+            text=" 1. Mando Físico (Reacciona al presionar botones / mover ejes) ",
+            font=("Consolas", 10, "bold"),
+            bg="#FFFFFF",
+            fg="#111111",
+            padx=8,
+            pady=8,
+        )
+        pad_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+
+        self.canvas = tk.Canvas(pad_panel, width=520, height=300, bg="#FFFFFF", highlightthickness=0)
+        self.canvas.pack()
+        self._dibujar_mando()
+
+        bytes_panel = tk.LabelFrame(
+            mid_container,
+            text=" 2. Paquete USB HID Recibido (Hexadecimal y Binario) ",
+            font=("Consolas", 10, "bold"),
+            bg="#FFFFFF",
+            fg="#111111",
+            padx=10,
+            pady=8,
+        )
+        bytes_panel.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(8, 0))
+
+        grid_bytes = tk.Frame(bytes_panel, bg="#FFFFFF")
+        grid_bytes.pack(fill=tk.BOTH, expand=True, pady=8)
+
+        for i in range(8):
+            col = i % 4
+            row = i // 4
+            cell = tk.Frame(grid_bytes, bg="#F9FAFB", bd=1, relief=tk.SOLID, padx=8, pady=10)
+            cell.grid(row=row, column=col, padx=5, pady=6, sticky="nsew")
+            grid_bytes.columnconfigure(col, weight=1)
+
+            lbl_t = tk.Label(cell, text=f"Byte {i}", font=("Consolas", 9, "bold"), bg="#F9FAFB", fg="#555555")
+            lbl_t.pack()
+            lbl_h = tk.Label(cell, text="00", font=("Consolas", 18, "bold"), bg="#F9FAFB", fg="#111111")
+            lbl_h.pack(pady=3)
+            lbl_b = tk.Label(cell, text="00000000", font=("Consolas", 9), bg="#F9FAFB", fg="#2563EB")
+            lbl_b.pack()
+
+            self.byte_boxes.append({"frame": cell, "title": lbl_t, "hex": lbl_h, "bin": lbl_b})
+
+        # 3. Pestañas inferiores: Terminal en vivo + HID Report Descriptor
+        notebook = ttk.Notebook(self.root)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=16, pady=(4, 14))
+
+        # Pestaña A: Consola en vivo
+        tab_term = tk.Frame(notebook, bg="#0F172A")
+        notebook.add(tab_term, text=" 3. Salida en Vivo (Terminal) ")
+
+        self.terminal = tk.Text(
+            tab_term,
+            height=11,
+            bg="#0F172A",
+            fg="#22C55E",
+            font=("Consolas", 10),
+            relief=tk.FLAT,
+            padx=10,
+            pady=8,
+        )
+        self.terminal.pack(fill=tk.BOTH, expand=True)
+
+        # Pestaña B: HID Report Descriptor
+        tab_desc = tk.Frame(notebook, bg="#FFFFFF", padx=10, pady=8)
+        notebook.add(tab_desc, text=" 4. HID Report Descriptor ")
+
+        tk.Label(
+            tab_desc,
+            text="Bytes crudos del Report Descriptor (en Hexadecimal) y estructura de items:",
+            font=("Consolas", 9, "bold"),
+            bg="#FFFFFF",
+            fg="#111111",
+        ).pack(anchor="w", pady=(0, 4))
+
+        self.desc_text = tk.Text(
+            tab_desc,
+            height=11,
+            bg="#F8FAFC",
+            fg="#111111",
+            font=("Consolas", 9),
+            relief=tk.SOLID,
+            bd=1,
+            padx=10,
+            pady=8,
+        )
+        self.desc_text.pack(fill=tk.BOTH, expand=True)
+
+    def _dibujar_mando(self) -> None:
+        c = self.canvas
+        self.canvas_items["L2"] = c.create_rectangle(65, 14, 130, 36, fill="#F3F4F6", outline="#111111", width=2)
+        c.create_text(97, 25, text="L2", font=("Consolas", 9, "bold"))
+
+        self.canvas_items["L1"] = c.create_rectangle(65, 40, 130, 62, fill="#F3F4F6", outline="#111111", width=2)
+        c.create_text(97, 51, text="L1", font=("Consolas", 9, "bold"))
+
+        self.canvas_items["R2"] = c.create_rectangle(390, 14, 455, 36, fill="#F3F4F6", outline="#111111", width=2)
+        c.create_text(422, 25, text="R2", font=("Consolas", 9, "bold"))
+
+        self.canvas_items["R1"] = c.create_rectangle(390, 40, 455, 62, fill="#F3F4F6", outline="#111111", width=2)
+        c.create_text(422, 51, text="R1", font=("Consolas", 9, "bold"))
+
+        c.create_oval(30, 64, 195, 250, fill="#F8FAFC", outline="#111111", width=2)
+        c.create_oval(325, 64, 490, 250, fill="#F8FAFC", outline="#111111", width=2)
+        c.create_rectangle(110, 66, 410, 210, fill="#F8FAFC", outline="#111111", width=2)
+
+        self.canvas_items["UP"] = c.create_rectangle(98, 92, 124, 118, fill="#FFFFFF", outline="#111111", width=2)
+        self.canvas_items["DOWN"] = c.create_rectangle(98, 144, 124, 170, fill="#FFFFFF", outline="#111111", width=2)
+        self.canvas_items["LEFT"] = c.create_rectangle(72, 118, 98, 144, fill="#FFFFFF", outline="#111111", width=2)
+        self.canvas_items["RIGHT"] = c.create_rectangle(124, 118, 150, 144, fill="#FFFFFF", outline="#111111", width=2)
+        c.create_rectangle(98, 118, 124, 144, fill="#E5E7EB", outline="#111111", width=1)
+
+        self.canvas_items["SELECT"] = c.create_rectangle(210, 126, 250, 142, fill="#FFFFFF", outline="#111111", width=2)
+        c.create_text(230, 152, text="SEL", font=("Consolas", 8, "bold"))
+
+        self.canvas_items["START"] = c.create_rectangle(270, 126, 310, 142, fill="#FFFFFF", outline="#111111", width=2)
+        c.create_text(290, 152, text="START", font=("Consolas", 8, "bold"))
+
+        btns = [
+            ("4", 408, 88),
+            ("1", 374, 120),
+            ("3", 442, 120),
+            ("2", 408, 152),
+        ]
+        for label, cx, cy in btns:
+            self.canvas_items[f"BTN_{label}"] = c.create_oval(
+                cx - 15, cy - 15, cx + 15, cy + 15, fill="#FFFFFF", outline="#111111", width=2
+            )
+            c.create_text(cx, cy, text=label, font=("Consolas", 10, "bold"))
+
+        # Stick Izquierdo
+        c.create_oval(155, 172, 225, 242, fill="#E2E8F0", outline="#111111", width=2)
+        c.create_line(190, 176, 190, 238, fill="#CBD5E1", dash=(2, 2))
+        c.create_line(159, 207, 221, 207, fill="#CBD5E1", dash=(2, 2))
+        self.canvas_items["STICK_L"] = c.create_oval(178, 195, 202, 219, fill="#2563EB", outline="#111111", width=2)
+        c.create_text(190, 256, text="Stick Izq", font=("Consolas", 8, "bold"))
+
+        # Stick Derecho
+        c.create_oval(295, 172, 365, 242, fill="#E2E8F0", outline="#111111", width=2)
+        c.create_line(330, 176, 330, 238, fill="#CBD5E1", dash=(2, 2))
+        c.create_line(299, 207, 361, 207, fill="#CBD5E1", dash=(2, 2))
+        self.canvas_items["STICK_R"] = c.create_oval(318, 195, 342, 219, fill="#2563EB", outline="#111111", width=2)
+        c.create_text(330, 256, text="Stick Der", font=("Consolas", 8, "bold"))
+
+    def _refrescar_dispositivos(self) -> None:
+        self.devices_map.clear()
+        if hid is None:
+            self.combo_devices["values"] = ["ERROR: Instala hidapi -> pip install hidapi"]
+            self.combo_devices.current(0)
+            return
+
+        opciones: List[str] = []
+        for dev in hid.enumerate():
+            vid = dev["vendor_id"]
+            pid = dev["product_id"]
+            nombre = dev.get("product_string") or "Dispositivo HID Genérico"
+            iface = dev.get("interface_number")
+            etiqueta = f"{nombre} (VID:0x{vid:04X} PID:0x{pid:04X} If:{iface})"
+            if etiqueta not in self.devices_map:
+                self.devices_map[etiqueta] = dev
+                opciones.append(etiqueta)
+
+        if opciones:
+            self.combo_devices["values"] = opciones
+            self.combo_devices.current(0)
+        else:
+            self.combo_devices["values"] = ["No se detectaron dispositivos HID"]
+            self.combo_devices.current(0)
+
+    def _recalibrar_centro(self) -> None:
+        self.center_report = self.prev_report
+        self._mover_stick_centro("STICK_L", 190, 207)
+        self._mover_stick_centro("STICK_R", 330, 207)
+        self.terminal.insert(tk.END, ">>> Centro de sticks recalibrado a posición actual.\n")
+        self.terminal.see(tk.END)
+
+    def _toggle_conexion(self) -> None:
+        if self.reading:
+            self._desconectar()
+        else:
+            self._conectar()
+
+    def _conectar(self) -> None:
+        if hid is None:
+            messagebox.showerror("Falta librería", "Ejecuta en terminal: pip install hidapi")
+            return
+
+        seleccion = self.combo_devices.get()
+        dev_info = self.devices_map.get(seleccion)
+        if not dev_info:
+            messagebox.showwarning("Sin selección", "Selecciona un dispositivo HID válido.")
+            return
+
+        try:
+            self.device = hid.device()
+            self.device.open_path(dev_info["path"])
+            self.device.set_nonblocking(True)
+        except Exception as exc:
+            messagebox.showerror(
+                "Error al abrir HID",
+                f"No se pudo abrir el dispositivo:\n{exc}\n\n"
+                "Tip: Cierra aplicaciones que estén usando el mando.",
+            )
+            return
+
+        self.reading = True
+        self.prev_report = None
+        self.center_report = None
+        self._mover_stick_centro("STICK_L", 190, 207)
+        self._mover_stick_centro("STICK_R", 330, 207)
+
+        self.btn_connect.configure(text="Desconectar", bg="#DC2626")
+        self.lbl_status.configure(text="CONECTADO (Leyendo en vivo)", fg="#16A34A")
+        self.terminal.insert(tk.END, f">>> Conectado a: {seleccion}\n")
+        self.terminal.see(tk.END)
+
+        self._mostrar_report_descriptor()
+
+        self.read_thread = threading.Thread(target=self._bucle_lectura_hid, daemon=True)
+        self.read_thread.start()
+
+    def _mostrar_report_descriptor(self) -> None:
+        self.desc_text.delete("1.0", tk.END)
+        if not self.device or not hasattr(self.device, "get_report_descriptor"):
+            self.desc_text.insert(tk.END, "No disponible en esta versión de hidapi.\n")
+            return
+
+        try:
+            raw_desc = bytes(self.device.get_report_descriptor())
+        except Exception as exc:
+            self.desc_text.insert(tk.END, f"No se pudo leer el Report Descriptor: {exc}\n")
+            return
+
+        if not raw_desc:
+            self.desc_text.insert(tk.END, "Report Descriptor vacío o no expuesto por la interfaz.\n")
+            return
+
+        hex_lines = []
+        for idx in range(0, len(raw_desc), 16):
+            chunk = raw_desc[idx : idx + 16]
+            hex_lines.append(f"{idx:04X}: " + " ".join(f"{b:02X}" for b in chunk))
+
+        self.desc_text.insert(tk.END, f"Longitud total: {len(raw_desc)} bytes\n")
+        self.desc_text.insert(tk.END, "\n".join(hex_lines) + "\n\n")
+        self.desc_text.insert(tk.END, "--- Estructura de Items (decodificación básica del descriptor) ---\n")
+        for linea in parsear_items_hid_descriptor(raw_desc):
+            self.desc_text.insert(tk.END, linea + "\n")
+
+    def _desconectar(self) -> None:
+        self.reading = False
+        if self.device:
+            try:
+                self.device.close()
+            except Exception:
+                pass
+            self.device = None
+        self._mover_stick_centro("STICK_L", 190, 207)
+        self._mover_stick_centro("STICK_R", 330, 207)
+        self.btn_connect.configure(text="Conectar y Leer", bg="#16A34A")
+        self.lbl_status.configure(text="Desconectado", fg="#DC2626")
+        self.terminal.insert(tk.END, ">>> Dispositivo desconectado.\n")
+        self.terminal.see(tk.END)
+
+    def _bucle_lectura_hid(self) -> None:
+        while self.reading and self.device:
+            try:
+                data = self.device.read(64)
+                if data:
+                    reporte = bytes(data)
+                    if reporte != self.prev_report:
+                        self.root.after(0, self._procesar_reporte_en_ui, reporte)
+                else:
+                    time.sleep(0.005)
+            except Exception as exc:
+                self.root.after(0, lambda e=exc: self.terminal.insert(tk.END, f"[ERROR LECTURA]: {e}\n"))
+                self.root.after(0, self._desconectar)
+                break
+
+    def _extraer_ejes(self, reporte: bytes, centro: bytes) -> Tuple[int, int, int, int, int, int, int, int]:
+        if len(reporte) >= 7 and reporte[0] == 0x7F and reporte[1] == 0xFF:
+            lx, ly = reporte[3], reporte[4]
+            clx, cly = centro[3], centro[4]
+            rx = reporte[2] if len(reporte) > 2 else 128
+            ry = reporte[5] if len(reporte) > 5 else 128
+            crx = centro[2] if len(centro) > 2 else 128
+            cry = centro[5] if len(centro) > 5 else 128
+        else:
+            lx = reporte[0] if len(reporte) > 0 else 128
+            ly = reporte[1] if len(reporte) > 1 else 128
+            rx = reporte[2] if len(reporte) > 2 else 128
+            ry = reporte[3] if len(reporte) > 3 else 128
+
+            clx = centro[0] if len(centro) > 0 else 128
+            cly = centro[1] if len(centro) > 1 else 128
+            crx = centro[2] if len(centro) > 2 else 128
+            cry = centro[3] if len(centro) > 3 else 128
+
+        return lx, ly, rx, ry, clx, cly, crx, cry
+
+    def _procesar_reporte_en_ui(self, reporte: bytes) -> None:
+        if self.center_report is None:
+            self.center_report = reporte
+
+        cambios: List[int] = []
+        for i in range(min(8, len(reporte))):
+            changed = self.prev_report is not None and i < len(self.prev_report) and self.prev_report[i] != reporte[i]
+            if changed:
+                cambios.append(i)
+
+            box = self.byte_boxes[i]
+            bg = "#FFF7ED" if changed else "#F9FAFB"
+            fg = "#EA580C" if changed else "#111111"
+            for k in ("frame", "title", "hex", "bin"):
+                box[k].configure(bg=bg)
+            box["hex"].configure(text=f"{reporte[i]:02X}", fg=fg)
+            box["bin"].configure(text=f"{reporte[i]:08b}")
+
+        if len(reporte) >= 5:
+            c_rep = self.center_report if self.center_report is not None else reporte
+            lx, ly, rx, ry, clx, cly, crx, cry = self._extraer_ejes(reporte, c_rep)
+
+            self._mover_stick("STICK_L", 190, 207, lx, ly, clx, cly)
+            self._mover_stick("STICK_R", 330, 207, rx, ry, crx, cry)
+
+            if len(reporte) >= 7:
+                b5 = reporte[5]
+                hat = b5 & 0x0F
+                self._pintar("UP", hat in (0, 1, 7))
+                self._pintar("RIGHT", hat in (1, 2, 3))
+                self._pintar("DOWN", hat in (3, 4, 5))
+                self._pintar("LEFT", hat in (5, 6, 7))
+
+                self._pintar("BTN_1", bool(b5 & 0x10))
+                self._pintar("BTN_2", bool(b5 & 0x20))
+                self._pintar("BTN_3", bool(b5 & 0x40))
+                self._pintar("BTN_4", bool(b5 & 0x80))
+
+                b6 = reporte[6]
+                self._pintar("L1", bool(b6 & 0x01))
+                self._pintar("R1", bool(b6 & 0x02))
+                self._pintar("L2", bool(b6 & 0x04))
+                self._pintar("R2", bool(b6 & 0x08))
+                self._pintar("SELECT", bool(b6 & 0x10))
+                self._pintar("START", bool(b6 & 0x20))
+
+        hex_str = " ".join(f"{b:02X}" for b in reporte)
+        bin_str = " ".join(f"{b:08b}" for b in reporte[:8])
+        self.terminal.insert(
+            tk.END,
+            f"HEX: {hex_str} | Cambios: {cambios}\n"
+            f"BIN: {bin_str}\n"
+            f"{'-' * 78}\n",
+        )
+        self.terminal.see(tk.END)
+        self.prev_report = reporte
+
+    def _pintar(self, item_key: str, activo: bool) -> None:
+        item_id = self.canvas_items.get(item_key)
+        if item_id:
+            self.canvas.itemconfig(item_id, fill="#F97316" if activo else "#FFFFFF")
+
+    def _mover_stick_centro(self, item_key: str, cx: int, cy: int) -> None:
+        item_id = self.canvas_items.get(item_key)
+        if item_id:
+            self.canvas.coords(item_id, cx - 12, cy - 12, cx + 12, cy + 12)
+
+    def _mover_stick(
+        self,
+        item_key: str,
+        cx: int,
+        cy: int,
+        val_x: int,
+        val_y: int,
+        center_x: int = 128,
+        center_y: int = 128,
+        deadzone: int = 5,
+    ) -> None:
+        item_id = self.canvas_items.get(item_key)
+        if not item_id:
+            return
+
+        if abs(val_x - center_x) <= deadzone:
+            dx = 0.0
+        else:
+            denom_x = float(255 - center_x) if val_x > center_x else float(max(1, center_x))
+            dx = ((val_x - center_x) / denom_x) * 18.0
+
+        if abs(val_y - center_y) <= deadzone:
+            dy = 0.0
+        else:
+            denom_y = float(255 - center_y) if val_y > center_y else float(max(1, center_y))
+            dy = ((val_y - center_y) / denom_y) * 18.0
+
+        self.canvas.coords(item_id, cx + dx - 12, cy + dy - 12, cx + dx + 12, cy + dy + 12)
+
+
+if __name__ == "__main__":
+    ventana = tk.Tk()
+    app = SeizaHIDVisualizerApp(ventana)
+    ventana.mainloop()
